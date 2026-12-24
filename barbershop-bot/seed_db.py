@@ -14,7 +14,7 @@ async def seed():
     logger.info("Connecting to Supabase...")
     supabase: Client = create_client(config.SUPABASE_URL, config.SUPABASE_KEY)
     
-    ctx = config.BUSINESS_CONTEXT
+    ctx = config.LOCAL_CONTEXT
 
     # 1. Seed Services
     logger.info("Seeding services...")

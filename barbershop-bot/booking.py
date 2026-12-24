@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from pathlib import Path
 from datetime import datetime, timedelta
 from aiogram.fsm.state import State, StatesGroup
@@ -20,19 +21,13 @@ class BookingState(StatesGroup):
     waiting_for_name = State()
     waiting_for_phone = State()
 
-def load_bookings() -> list:
-    """
-    Loads all bookings from Supabase, with local JSON file fallback.
-    """
-    if config.supabase_client:
-        try:
-            res = config.supabase_client.table("barbershop_bookings").select("*").execute()
-            if res.data is not None:
-                return res.data
-        except Exception as e:
-            logger.error(f"Error loading bookings from Supabase: {e}")
-            
-    # Local fallback
+class BookingStorageError(Exception):
+    """The bookings database could not be read or written."""
+
+class SlotUnavailableError(Exception):
+    """The requested time is no longer free."""
+
+def _load_local_bookings() -> list:
     if not BOOKINGS_FILE.exists():
         return []
     try:
@@ -42,29 +37,160 @@ def load_bookings() -> list:
         logger.error(f"Error loading bookings: {e}")
         return []
 
-def save_booking(booking_data: dict):
+def save_local_bookings(bookings: list):
+    with open(BOOKINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(bookings, f, ensure_ascii=False, indent=2)
+
+def load_bookings() -> list:
     """
-    Saves a booking to Supabase, with local JSON file fallback.
+    Loads bookings, oldest first. Supabase returns at most 1000 rows per request,
+    so ask for the newest ones.
     """
     if config.supabase_client:
         try:
-            # Supabase upsert/insert
-            config.supabase_client.table("barbershop_bookings").insert(booking_data).execute()
-            logger.info("Booking saved to Supabase successfully.")
-            return
+            res = (
+                config.supabase_client.table("barbershop_bookings")
+                .select("*").order("created_at", desc=True).execute()
+            )
+            return list(reversed(res.data or []))
         except Exception as e:
-            logger.error(f"Error saving booking to Supabase: {e}")
-            # Continue to local fallback as safety measure
-            
-    # Local fallback
-    bookings = load_bookings()
-    bookings.append(booking_data)
+            logger.error(f"Error loading bookings from Supabase: {e}")
+            return []
+    return _load_local_bookings()
+
+def load_day_bookings(date_str: str) -> list:
+    """
+    Active bookings for one day. Raises BookingStorageError instead of returning an
+    empty list, because an empty list would make every slot look free.
+    """
+    if config.supabase_client:
+        try:
+            res = (
+                config.supabase_client.table("barbershop_bookings")
+                .select("*").eq("date", date_str).execute()
+            )
+            bookings = res.data or []
+        except Exception as e:
+            raise BookingStorageError(f"Could not load bookings for {date_str}: {e}") from e
+    else:
+        bookings = [b for b in _load_local_bookings() if b.get("date") == date_str]
+    return [b for b in bookings if b.get("status") != "cancelled"]
+
+def save_booking(booking_data: dict):
+    """
+    Saves a booking. Raises BookingStorageError on failure, so the client is never
+    told "success" for a booking the barbershop cannot see.
+    """
     try:
-        with open(BOOKINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(bookings, f, ensure_ascii=False, indent=2)
-        logger.info("Booking saved locally.")
+        if config.supabase_client:
+            config.supabase_client.table("barbershop_bookings").insert(booking_data).execute()
+        else:
+            save_local_bookings(_load_local_bookings() + [booking_data])
     except Exception as e:
-        logger.error(f"Error saving booking locally: {e}")
+        raise BookingStorageError(f"Could not save booking: {e}") from e
+    logger.info("Booking saved.")
+
+def update_booking(booking_id: str, **fields):
+    """Updates one booking. The local file is reread so newer bookings are not overwritten."""
+    if config.supabase_client:
+        config.supabase_client.table("barbershop_bookings").update(fields).eq("id", booking_id).execute()
+        return
+    bookings = _load_local_bookings()
+    for b in bookings:
+        if b.get("id") == booking_id:
+            b.update(fields)
+    save_local_bookings(bookings)
+
+# ----------------- Availability -----------------
+
+SLOT_STEP_MINUTES = 30
+DEFAULT_DURATION_MINUTES = 60
+DEFAULT_HOURS = (10 * 60, 21 * 60)
+
+def _to_minutes(time_str: str) -> int:
+    hours, minutes = time_str.split(":")[:2]
+    return int(hours) * 60 + int(minutes)
+
+def get_working_hours(date_str: str):
+    """Returns (open, close) in minutes from midnight, or None if closed that day."""
+    weekday = datetime.strptime(date_str, "%Y-%m-%d").weekday()
+    key = {5: "saturday", 6: "sunday"}.get(weekday, "weekdays")
+    hours = str((config.get_business_context().get("working_hours") or {}).get(key) or "").strip()
+    if not hours:
+        return DEFAULT_HOURS
+    if "24/7" in hours or "круглосуточно" in hours.lower():
+        return (0, 24 * 60)
+    times = re.findall(r"(\d{1,2})[:.](\d{2})", hours)
+    if len(times) < 2:
+        return None  # e.g. "Выходной"
+    opens, closes = (int(h) * 60 + int(m) for h, m in times[:2])
+    if closes <= opens:
+        closes = 24 * 60  # open past midnight: offer slots until the end of the day
+    return (opens, closes)
+
+def _free_barbers(start: int, duration: int, day_bookings: list, barbers: list, durations: dict) -> list:
+    """Barbers with nothing overlapping [start, start + duration)."""
+    active_ids = {b["id"] for b in barbers}
+    busy, unassigned = set(), 0
+    for b in day_bookings:
+        try:
+            b_start = _to_minutes(b["time"])
+        except (KeyError, ValueError, AttributeError):
+            continue
+        b_end = b_start + durations.get(b.get("service_id"), DEFAULT_DURATION_MINUTES)
+        if b_start < start + duration and start < b_end:
+            if b.get("barber_id") in active_ids:
+                busy.add(b["barber_id"])
+            elif b.get("barber_id") in (None, "any"):
+                unassigned += 1
+    free = [b for b in barbers if b["id"] not in busy]
+    # Old bookings without a specific barber still need somebody to do them
+    return free if len(free) > unassigned else []
+
+def get_available_slots(date_str: str, barber_id: str, duration: int) -> list:
+    hours = get_working_hours(date_str)
+    if not hours:
+        return []
+    opens, closes = hours
+    now = config.now()
+    day_start = datetime.strptime(date_str, "%Y-%m-%d")
+    day_bookings = load_day_bookings(date_str)
+    barbers = config.get_active_barbers()
+    durations = config.get_service_durations()
+
+    slots = []
+    for start in range(opens, closes - duration + 1, SLOT_STEP_MINUTES):
+        if day_start + timedelta(minutes=start) <= now:
+            continue
+        free = _free_barbers(start, duration, day_bookings, barbers, durations)
+        if free and (barber_id == "any" or any(b["id"] == barber_id for b in free)):
+            slots.append(f"{start // 60:02d}:{start % 60:02d}")
+    return slots
+
+def create_booking(record: dict, duration: int) -> dict:
+    """
+    Rechecks the slot, assigns a real barber if the client chose "any", and saves.
+    Deliberately has no awaits: two clients cannot both pass the check.
+    """
+    start = _to_minutes(record["time"])
+    starts_at = datetime.strptime(record["date"], "%Y-%m-%d") + timedelta(minutes=start)
+    if starts_at <= config.now():
+        raise SlotUnavailableError(record["time"])
+
+    day_bookings = load_day_bookings(record["date"])
+    free = _free_barbers(
+        start, duration, day_bookings, config.get_active_barbers(), config.get_service_durations()
+    )
+    if record["barber_id"] != "any":
+        free = [b for b in free if b["id"] == record["barber_id"]]
+    if not free:
+        raise SlotUnavailableError(record["time"])
+
+    # Give "any" bookings to whoever has the fewest that day
+    barber = min(free, key=lambda b: sum(d.get("barber_id") == b["id"] for d in day_bookings))
+    record = {**record, "barber_id": barber["id"], "barber_name": barber["name"]}
+    save_booking(record)
+    return record
 
 # Keyboard Builders for States
 def get_services_keyboard() -> InlineKeyboardMarkup:
@@ -98,7 +224,7 @@ def get_barbers_keyboard() -> InlineKeyboardMarkup:
 
 def get_dates_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    today = datetime.now()
+    today = config.now()
     
     # Generate buttons for next 5 days
     for i in range(5):
@@ -118,48 +244,11 @@ def get_dates_keyboard() -> InlineKeyboardMarkup:
     builder.button(text="❌ Отмена", callback_data="cancel_booking")
     return builder.as_markup()
 
-def get_times_keyboard(date_str: str, barber_id: str) -> InlineKeyboardMarkup:
+def get_times_keyboard(slots: list) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    
-    # Standard working time slots
-    all_slots = ["10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00"]
-    
-    # Load active barbers to calculate capacity
-    barbers = config.get_active_barbers()
-    total_barbers_count = max(1, len(barbers))
-    
-    # Filter out already booked slots with advanced collision logic
-    bookings = load_bookings()
-    booked_slots = set()
-    
-    for slot in all_slots:
-        # Get active bookings at this date, time and not cancelled
-        slot_bookings = [
-            b for b in bookings 
-            if b.get("date") == date_str 
-            and b.get("time") == slot 
-            and b.get("status") != "cancelled"
-        ]
-        
-        total_bookings_at_slot = len(slot_bookings)
-        
-        # If all barbers are busy, slot is unavailable for everyone
-        if total_bookings_at_slot >= total_barbers_count:
-            booked_slots.add(slot)
-            continue
-            
-        # If client wants a specific barber
-        if barber_id != "any":
-            # Check if this specific barber is already booked
-            is_barber_busy = any(b.get("barber_id") == barber_id for b in slot_bookings)
-            if is_barber_busy:
-                booked_slots.add(slot)
-                
-    available_slots = [slot for slot in all_slots if slot not in booked_slots]
-    
-    for slot in available_slots:
+    for slot in slots:
         builder.button(text=slot, callback_data=f"select_time:{slot}")
-        
     builder.adjust(4)
+    builder.row(InlineKeyboardButton(text="📅 Другой день", callback_data="change_date"))
     builder.row(InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_booking"))
     return builder.as_markup()
