@@ -424,61 +424,6 @@ export default function Home() {
           </div>
         </section>
 
-        {/* ========== TESTIMONIALS ========== */}
-        <section className="py-24 px-6 relative" id="workflow">
-          <div className="max-w-[1280px] mx-auto">
-            <div className="text-center mb-20 space-y-4">
-              <span className="text-label-caps text-cyan-400 py-1.5 px-4 bg-cyan-400/5 border border-cyan-400/20 rounded-full">
-                Отзывы
-              </span>
-              <h2 className="text-display-lg text-white">
-                Что говорят о нашей работе
-              </h2>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
-              {[
-                {
-                  quote: "Сотрудничество с WebPro изменило всё для нашего бизнеса. Наш сайт стоматологии был готов всего за 4 дня, и теперь новые пациенты записываются к нам ежедневно напрямую через WhatsApp!",
-                  name: "Алина Каримова",
-                  role: "Директор клиники «Белая Улыбка»",
-                  img: "https://lh3.googleusercontent.com/aida/ADBb0ugejSBJkxzcJLyN0gmdiCooPN0W5elBKgHRLRp0hYovwP6iT0kHyKWppspJ1sl2yV4FVf-SCqry9P0YfKycQpDSaZSwKaIHznF7uwZNPbyp9yrJJ8-6zhBsy5SoXhm4d3gyNrHV5XL03P4RAIDvzsMI9N6M2OGwYM2E8xUnaOx7FlRTuw-rndp1HMCXoz5YDyc6BDL2mu4F8PhPYrrhROjoDmghx9PfVbTQPtPOiD7-UMtCvss0zShzs7o"
-                },
-                {
-                  quote: "Удобное интерактивное меню и бронь столов. Все заявки приходят напрямую мне в WhatsApp. Отличная работа!",
-                  name: "Меерим",
-                  role: "Ресторан «Чайхана Бишкек»",
-                  img: "https://lh3.googleusercontent.com/aida/ADBb0ujY-rq7qafUE5fRftifaOUzhMrq88NBfy8QJI1PPxEXWfVVJ7MGhbtBxzYIbON2DcEjd2jmaKrYQNJN55wBqLiLFqipQiJ82JsEE5O4tHsNTnPLcG5QyrC7qkZrpX72FjtPiXGtCFlHwuwhOvaGirWDT1JvohwTrDY6HdsELM39TJ78osEWGGAnQ36-oc5wmX-xuT6F8wgY2Cqy7tW6zH6OTM83xZmYj_mhLiwns2lUXCWbgzCVHro1dQ"
-                },
-                {
-                  quote: "Ребята сделали стильный темный сайт для детейлинга и ремонта. Сразу пошел приток клиентов. Рекомендую!",
-                  name: "Арсен",
-                  role: "Автосервис «АвтоПро»",
-                  img: "https://lh3.googleusercontent.com/aida/ADBb0ujdbagK7yLAHIQZQfKVh3VnZokWaKm-ZnoSkR72TM61Pyt2SYJLBKv109qi3pQ97u-hT7yatnHg5HHvOrxj2tDd6c1yfPPZhAKAT3zLoOL4unrbIae6QCuyzzWFhL815sidVtVK46Kpu46ViwcW6QvO4GqfMoPx3RU5FDojWHoE8WFVIGtFePuhjEm-qCSypiFSADwqsZO7SIyNJp1akKEv7zHy_5EQ7htjBO2dcWSED5kpF6uhZQQ7V6A"
-                }
-              ].map((t, idx) => (
-                <div key={idx} className="bg-[#0F172A]/50 backdrop-blur-md rounded-2xl p-8 border border-white/5 flex flex-col justify-between hover:border-cyan-400/20 shadow-xl transition-all duration-300 relative">
-                  <span className="absolute top-6 right-6 text-6xl text-cyan-400/5 font-serif select-none pointer-events-none">“</span>
-                  <p className="text-body-md text-[#8FA0B5] italic leading-relaxed mb-8 relative z-10">
-                    &ldquo;{t.quote}&rdquo;
-                  </p>
-                  <div className="flex items-center gap-4 border-t border-white/5 pt-6">
-                    <img 
-                      alt={t.name} 
-                      className="w-12 h-12 rounded-full object-cover border-2 border-cyan-400/20" 
-                      src={t.img}
-                    />
-                    <div>
-                      <div className="font-bold text-white text-sm">{t.name}</div>
-                      <div className="text-xs text-[#8FA0B5] mt-0.5">{t.role}</div>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </section>
-
         {/* ========== PROCESS SECTION ========== */}
         <section className="py-24 px-6 bg-[#0B0E17]/40 border-y border-white/5 relative z-10" id="workflow">
           <div className="max-w-[1280px] mx-auto">

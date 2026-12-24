@@ -214,7 +214,8 @@ export default function BarbershopAdmin() {
     e.preventDefault();
     if (!newBarberName.trim()) return;
 
-    const id = newBarberName.toLowerCase().replace(/\s+/g, "_");
+    // Short ASCII id: Telegram buttons allow only 64 bytes, and Cyrillic takes 2 per letter
+    const id = `b_${crypto.randomUUID().slice(0, 8)}`;
     const newBarber = {
       id,
       name: newBarberName.trim(),
@@ -272,7 +273,7 @@ export default function BarbershopAdmin() {
     e.preventDefault();
     if (!newServiceName.trim() || !newServicePrice) return;
 
-    const id = newServiceName.toLowerCase().replace(/\s+/g, "_");
+    const id = `s_${crypto.randomUUID().slice(0, 8)}`;
     const newService = {
       id,
       name: newServiceName.trim(),

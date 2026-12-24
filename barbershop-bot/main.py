@@ -1,11 +1,14 @@
 import os
+import re
 import sys
 import logging
 import asyncio
-from datetime import datetime
+import uuid
+from datetime import datetime, timedelta
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -46,6 +49,10 @@ class ClientState(StatesGroup):
     waiting_for_referral = State()
     waiting_for_review_rating = State()
     waiting_for_review_comment = State()
+
+def md(value) -> str:
+    """Escapes text for Telegram Markdown. A username like ivan_p would otherwise break the message."""
+    return re.sub(r"([_*`\[])", r"\\\1", str(value or ""))
 
 # Reply Keyboard (persistent menu at the bottom)
 def get_main_menu_keyboard():
@@ -167,8 +174,8 @@ async def cmd_admin(message: Message):
             date_formatted = date_str
             
         text += (
-            f"{idx}. 👤 **{b.get('client_name')}** ({b.get('client_phone')})\n"
-            f"   💇‍♂️ {b.get('service_name')} ({b.get('price')} сом) — Мастер: {b.get('barber_name')}\n"
+            f"{idx}. 👤 **{md(b.get('client_name'))}** ({md(b.get('client_phone'))})\n"
+            f"   💇‍♂️ {md(b.get('service_name'))} ({b.get('price')} сом) — Мастер: {md(b.get('barber_name'))}\n"
             f"   🕒 {date_formatted} в {b.get('time')}\n\n"
         )
 
@@ -191,7 +198,7 @@ async def show_my_bookings(message: Message):
     upcoming = []
     past = []
     
-    now = datetime.now()
+    now = config.now()
     for b in my_bookings:
         if b.get("status") == "cancelled":
             continue
@@ -329,14 +336,18 @@ async def cb_cancel_booking(callback: CallbackQuery):
     bookings = booking.load_bookings()
     target_booking = next((b for b in bookings if b.get("id") == booking_id), None)
     
-    if not target_booking:
+    if (
+        not target_booking
+        or target_booking.get("user_id") != user_id
+        or target_booking.get("status") != "confirmed"
+    ):
         await callback.answer("Запись не найдена.", show_alert=True)
         return
         
     # Check 3 hour rule
     try:
         b_dt = datetime.strptime(f"{target_booking.get('date')} {target_booking.get('time')}", "%Y-%m-%d %H:%M")
-        now = datetime.now()
+        now = config.now()
         time_diff = b_dt - now
         if time_diff < timedelta(hours=3):
             await callback.message.answer(
@@ -351,26 +362,13 @@ async def cb_cancel_booking(callback: CallbackQuery):
         logger.error(f"Error parsing date during cancellation check: {e}")
         
     # Cancel the booking
-    target_booking["status"] = "cancelled"
-    
-    if config.supabase_client:
-        try:
-            config.supabase_client.table("barbershop_bookings").update({"status": "cancelled"}).eq("id", booking_id).execute()
-        except Exception as e:
-            logger.error(f"Error cancelling booking in Supabase: {e}")
-    else:
-        # Save locally
-        local_bookings = booking.load_bookings()
-        for idx, b in enumerate(local_bookings):
-            if b.get("id") == booking_id:
-                local_bookings[idx]["status"] = "cancelled"
-                break
-        try:
-            with open(booking.BOOKINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump(local_bookings, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            logger.error(f"Error saving cancelled booking locally: {e}")
-            
+    try:
+        booking.update_booking(booking_id, status="cancelled")
+    except Exception as e:
+        logger.error(f"Error cancelling booking {booking_id}: {e}")
+        await callback.answer("Не удалось отменить запись. Попробуйте ещё раз или позвоните нам.", show_alert=True)
+        return
+
     await callback.message.edit_text("❌ **Запись успешно отменена.** Ждем вас в другой раз!", parse_mode=ParseMode.MARKDOWN)
     await callback.answer()
     
@@ -380,10 +378,10 @@ async def cb_cancel_booking(callback: CallbackQuery):
     
     admin_msg = (
         f"🚨 **Запись отменена клиентом!**\n\n"
-        f"👤 **Клиент:** {target_booking.get('client_name')} (@{target_booking.get('username', '')})\n"
-        f"📱 **Телефон:** {target_booking.get('client_phone')}\n"
-        f"💇‍♂️ **Услуга:** {target_booking.get('service_name')} ({target_booking.get('price')} сом)\n"
-        f"💈 **Мастер:** {target_booking.get('barber_name')}\n"
+        f"👤 **Клиент:** {md(target_booking.get('client_name'))} (@{md(target_booking.get('username'))})\n"
+        f"📱 **Телефон:** {md(target_booking.get('client_phone'))}\n"
+        f"💇‍♂️ **Услуга:** {md(target_booking.get('service_name'))} ({target_booking.get('price')} сом)\n"
+        f"💈 **Мастер:** {md(target_booking.get('barber_name'))}\n"
         f"📅 **Дата:** {date_formatted}\n"
         f"🕒 **Время:** {target_booking.get('time')}\n"
     )
@@ -506,7 +504,8 @@ async def process_service(callback: CallbackQuery, state: FSMContext):
     await state.update_data(
         service_id=service_id,
         service_name=service["name"],
-        price=service["price"]
+        price=service["price"],
+        duration_minutes=service.get("duration_minutes") or booking.DEFAULT_DURATION_MINUTES
     )
     
     await state.set_state(BookingState.waiting_for_barber)
@@ -543,33 +542,45 @@ async def process_barber(callback: CallbackQuery, state: FSMContext):
     )
     await callback.answer()
 
+async def show_times(data: dict, state: FSMContext, send, notice: str = ""):
+    """Shows the free times for the chosen day through `send` (edit_text or answer)."""
+    try:
+        slots = booking.get_available_slots(data["date"], data["barber_id"], data["duration_minutes"])
+    except booking.BookingStorageError as e:
+        logger.error(e)
+        await state.clear()
+        await send("⚠️ Не получилось загрузить расписание. Попробуйте чуть позже или позвоните нам.")
+        return
+
+    date_formatted = datetime.strptime(data["date"], "%Y-%m-%d").strftime("%d.%m.%Y")
+    question = "Выбери подходящее время:" if slots else "😔 На этот день свободного времени нет. Выбери другой день."
+    await state.set_state(BookingState.waiting_for_time)
+    await send(
+        f"{notice}Выбрано: **{md(data['service_name'])}**\n"
+        f"Мастер: **{md(data['barber_name'])}**\n"
+        f"Дата: **{date_formatted}**\n\n"
+        f"{question}",
+        reply_markup=booking.get_times_keyboard(slots),
+        parse_mode=ParseMode.MARKDOWN
+    )
+
 # 3. Date Selected -> Ask for Time slot
 @router.callback_query(StateFilter(BookingState.waiting_for_date), F.data.startswith("select_date:"))
 async def process_date(callback: CallbackQuery, state: FSMContext):
-    date_str = callback.data.split(":")[1]
-    
-    await state.update_data(date=date_str)
-    await state.set_state(BookingState.waiting_for_time)
-    
-    data = await state.get_data()
-    # Format date for display
-    date_obj = datetime.strptime(date_str, "%Y-%m-%d")
-    date_formatted = date_obj.strftime("%d.%m.%Y")
-    
-    await callback.message.edit_text(
-        f"Выбрано: **{data['service_name']}**\n"
-        f"Мастер: **{data['barber_name']}**\n"
-        f"Дата: **{date_formatted}**\n\n"
-        "Выбери подходящее время:",
-        reply_markup=booking.get_times_keyboard(date_str, data["barber_id"]),
-        parse_mode=ParseMode.MARKDOWN
-    )
+    await state.update_data(date=callback.data.split(":")[1])
+    await show_times(await state.get_data(), state, callback.message.edit_text)
+    await callback.answer()
+
+@router.callback_query(StateFilter(BookingState.waiting_for_time), F.data == "change_date")
+async def process_change_date(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(BookingState.waiting_for_date)
+    await callback.message.edit_text("Выбери удобный день для визита:", reply_markup=booking.get_dates_keyboard())
     await callback.answer()
 
 # 4. Time Selected -> Ask for Name
 @router.callback_query(StateFilter(BookingState.waiting_for_time), F.data.startswith("select_time:"))
 async def process_time(callback: CallbackQuery, state: FSMContext):
-    time_str = callback.data.split(":")[1]
+    time_str = callback.data.split(":", 1)[1]
     
     await state.update_data(time=time_str)
     await state.set_state(BookingState.waiting_for_name)
@@ -582,7 +593,7 @@ async def process_time(callback: CallbackQuery, state: FSMContext):
 # 5. Name Entered -> Ask for Phone number
 @router.message(StateFilter(BookingState.waiting_for_name))
 async def process_name(message: Message, state: FSMContext):
-    name = message.text.strip()
+    name = (message.text or "").strip()
     if len(name) < 2:
         await message.answer("Имя слишком короткое. Введите настоящее имя:")
         return
@@ -608,7 +619,7 @@ async def process_phone(message: Message, state: FSMContext):
     if message.contact:
         phone = message.contact.phone_number
     else:
-        phone = message.text.strip()
+        phone = (message.text or "").strip()
         # Basic validation: ensure there are numbers
         cleaned_phone = "".join(filter(str.isdigit, phone))
         if len(cleaned_phone) < 6:
@@ -650,7 +661,7 @@ async def process_phone(message: Message, state: FSMContext):
     
     # Structure booking record
     booking_record = {
-        "id": f"bk_{int(datetime.now().timestamp())}",
+        "id": f"bk_{uuid.uuid4().hex[:16]}",
         "user_id": user_id,
         "username": message.from_user.username or "",
         "client_name": data["client_name"],
@@ -662,7 +673,7 @@ async def process_phone(message: Message, state: FSMContext):
         "barber_name": data["barber_name"],
         "date": data["date"],
         "time": data["time"],
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": config.utc_timestamp(),
         "status": "confirmed",
         "loyalty_processed": False,
         "discount_applied": discount_applied,
@@ -671,8 +682,31 @@ async def process_phone(message: Message, state: FSMContext):
         "review_requested": False
     }
     
-    # Save booking
-    booking.save_booking(booking_record)
+    # Recheck the slot and save
+    try:
+        booking_record = booking.create_booking(booking_record, data["duration_minutes"])
+    except booking.SlotUnavailableError:
+        await message.answer("Это время только что заняли.", reply_markup=get_main_menu_keyboard())
+        await show_times(data, state, message.answer, notice="⏳ Давай подберём другое время.\n\n")
+        return
+    except booking.BookingStorageError as e:
+        logger.error(e)
+        await state.clear()
+        await message.answer(
+            "⚠️ Не получилось сохранить запись, время за вами НЕ закреплено. "
+            "Попробуйте ещё раз чуть позже или позвоните нам.",
+            reply_markup=get_main_menu_keyboard()
+        )
+        for admin_id in config.ADMIN_TELEGRAM_IDS:
+            try:
+                await bot.send_message(
+                    admin_id,
+                    f"🚨 Запись не сохранилась, перезвоните клиенту: {data['client_name']}, {phone}, "
+                    f"{data['service_name']}, {data['date']} {data['time']}"
+                )
+            except Exception as send_error:
+                logger.error(f"Error sending admin failure notification: {send_error}")
+        return
     
     # Format date for display
     date_obj = datetime.strptime(data["date"], "%Y-%m-%d")
@@ -680,15 +714,15 @@ async def process_phone(message: Message, state: FSMContext):
     
     success_text = (
         "🎉 **Запись успешно оформлена!**\n\n"
-        f"👤 **Имя:** {data['client_name']}\n"
-        f"📞 **Телефон:** {phone}\n"
-        f"💇‍♂️ **Услуга:** {data['service_name']} ({final_price} сом)\n"
+        f"👤 **Имя:** {md(data['client_name'])}\n"
+        f"📞 **Телефон:** {md(phone)}\n"
+        f"💇‍♂️ **Услуга:** {md(data['service_name'])} ({final_price} сом)\n"
     )
     if discount_applied:
         success_text += f"🎁 **Применена скидка:** {discount_source} (Обычная цена: {data['price']} сом)\n"
         
     success_text += (
-        f"💈 **Мастер:** {data['barber_name']}\n"
+        f"💈 **Мастер:** {md(booking_record['barber_name'])}\n"
         f"📅 **Дата:** {date_formatted}\n"
         f"🕒 **Время:** {data['time']}\n\n"
         "Ждём тебя в гости! Если твои планы изменятся, пожалуйста, отмени запись через меню «Мои записи». 😉"
@@ -703,11 +737,11 @@ async def process_phone(message: Message, state: FSMContext):
     # Admin notification
     admin_msg = (
         f"🆕 **Новая запись!**\n\n"
-        f"👤 **Клиент:** {data['client_name']} (@{message.from_user.username or ''})\n"
-        f"📱 **Телефон:** {phone}\n"
-        f"💇‍♂️ **Услуга:** {data['service_name']} ({final_price} сом"
+        f"👤 **Клиент:** {md(data['client_name'])} (@{md(message.from_user.username)})\n"
+        f"📱 **Телефон:** {md(phone)}\n"
+        f"💇‍♂️ **Услуга:** {md(data['service_name'])} ({final_price} сом"
         f"{' - применилась скидка!' if discount_applied else ''})\n"
-        f"💈 **Мастер:** {data['barber_name']}\n"
+        f"💈 **Мастер:** {md(booking_record['barber_name'])}\n"
         f"📅 **Дата:** {date_formatted}\n"
         f"🕒 **Время:** {data['time']}\n"
     )
@@ -729,16 +763,19 @@ async def handle_user_text(message: Message):
     # Send request to AI Engine
     ai_reply = await ai_engine.generate_ai_reply(message.from_user.id, message.text)
     
-    await message.answer(ai_reply, parse_mode=ParseMode.MARKDOWN)
+    try:
+        await message.answer(ai_reply, parse_mode=ParseMode.MARKDOWN)
+    except TelegramBadRequest:
+        # The AI wrote something that is not valid Telegram Markdown
+        await message.answer(ai_reply)
 
 # ----------------- Background Async Loops -----------------
 
 async def booking_reminder_loop():
-    import json
     while True:
         try:
             bookings = booking.load_bookings()
-            now = datetime.now()
+            now = config.now()
             
             for b in bookings:
                 if b.get("status") != "confirmed":
@@ -761,18 +798,14 @@ async def booking_reminder_loop():
                     date_formatted = date_obj.strftime("%d.%m.%Y")
                     msg = (
                         f"🔔 **Напоминание о записи!**\n\n"
-                        f"Завтра в **{b.get('time')}** вас ждет стрижка у мастера **{b.get('barber_name')}**.\n"
-                        f"Услуга: {b.get('service_name')} ({b.get('price')} сом).\n\n"
+                        f"Завтра в **{b.get('time')}** вас ждет стрижка у мастера **{md(b.get('barber_name'))}**.\n"
+                        f"Услуга: {md(b.get('service_name'))} ({b.get('price')} сом).\n\n"
                         f"Ждем вас! Если планы изменились, пожалуйста, отмените запись через меню «Мои записи»."
                     )
                     try:
                         await bot.send_message(user_id, msg, parse_mode=ParseMode.MARKDOWN)
                         b["reminder_sent_24h"] = True
-                        if config.supabase_client:
-                            config.supabase_client.table("barbershop_bookings").update({"reminder_sent_24h": True}).eq("id", b.get("id")).execute()
-                        else:
-                            with open(booking.BOOKINGS_FILE, "w", encoding="utf-8") as f:
-                                json.dump(bookings, f, ensure_ascii=False, indent=2)
+                        booking.update_booking(b["id"], reminder_sent_24h=True)
                         logger.info(f"Sent 24h reminder to user {user_id} for booking {b.get('id')}")
                     except Exception as e:
                         logger.error(f"Error sending 24h reminder: {e}")
@@ -781,17 +814,13 @@ async def booking_reminder_loop():
                 if timedelta(hours=1.5) <= time_to_appt <= timedelta(hours=2) and not b.get("reminder_sent_2h"):
                     msg = (
                         f"⚡ **Визит уже скоро!**\n\n"
-                        f"Через 2 часа (в **{b.get('time')}**) у вас запись у мастера **{b.get('barber_name')}**.\n"
+                        f"Через 2 часа (в **{b.get('time')}**) у вас запись у мастера **{md(b.get('barber_name'))}**.\n"
                         f"Пожалуйста, не опаздывайте! 😉"
                     )
                     try:
                         await bot.send_message(user_id, msg, parse_mode=ParseMode.MARKDOWN)
                         b["reminder_sent_2h"] = True
-                        if config.supabase_client:
-                            config.supabase_client.table("barbershop_bookings").update({"reminder_sent_2h": True}).eq("id", b.get("id")).execute()
-                        else:
-                            with open(booking.BOOKINGS_FILE, "w", encoding="utf-8") as f:
-                                json.dump(bookings, f, ensure_ascii=False, indent=2)
+                        booking.update_booking(b["id"], reminder_sent_2h=True)
                         logger.info(f"Sent 2h reminder to user {user_id} for booking {b.get('id')}")
                     except Exception as e:
                         logger.error(f"Error sending 2h reminder: {e}")
@@ -802,11 +831,10 @@ async def booking_reminder_loop():
         await asyncio.sleep(30)
 
 async def loyalty_processing_loop():
-    import json
     while True:
         try:
             bookings = booking.load_bookings()
-            now = datetime.now()
+            now = config.now()
             
             for b in bookings:
                 user_id = b.get("user_id")
@@ -897,7 +925,7 @@ async def loyalty_processing_loop():
                             inv_stars = "⭐" * inv_visits_after + "☆" * (3 - inv_visits_after)
                             inv_msg = (
                                 f"👥 **Ваш реферал завершил стрижку!**\n\n"
-                                f"Ваш друг **{client.get('full_name')}** совершил свой первый визит! Вам начислен +1 бонусный визит к лояльности. 🎉\n\n"
+                                f"Ваш друг **{md(client.get('full_name'))}** совершил свой первый визит! Вам начислен +1 бонусный визит к лояльности. 🎉\n\n"
                                 f"🏆 Баланс лояльности: **{inv_visits_after}/3** {inv_stars}\n"
                             )
                             if inv_discount_available and not inviter.get("discount_available"):
@@ -912,14 +940,7 @@ async def loyalty_processing_loop():
                                     
                     # Mark booking as loyalty processed
                     b["loyalty_processed"] = True
-                    if config.supabase_client:
-                        try:
-                            config.supabase_client.table("barbershop_bookings").update({"loyalty_processed": True}).eq("id", booking_id).execute()
-                        except Exception as e:
-                            logger.error(f"Error updating loyalty_processed in Supabase: {e}")
-                    else:
-                        with open(booking.BOOKINGS_FILE, "w", encoding="utf-8") as f:
-                            json.dump(bookings, f, ensure_ascii=False, indent=2)
+                    booking.update_booking(b["id"], loyalty_processed=True)
                             
                     logger.info(f"Processed loyalty for completed booking {booking_id}")
                     
@@ -932,8 +953,8 @@ async def loyalty_processing_loop():
                         
                     time_since_appt = now - b_dt
                     
-                    # For live operations, 1 hour delay.
-                    if time_since_appt >= timedelta(hours=1):
+                    # Wait an hour, but never ask about old visits (e.g. after downtime).
+                    if timedelta(hours=1) <= time_since_appt <= timedelta(hours=48):
                         kb_builder = InlineKeyboardBuilder()
                         for r in range(5, 0, -1):
                             stars_str = "⭐" * r
@@ -941,18 +962,14 @@ async def loyalty_processing_loop():
                         kb_builder.adjust(1)
                         
                         review_msg = (
-                            f"👋 **Как вам стрижка у мастера {b.get('barber_name')}?**\n\n"
+                            f"👋 **Как вам стрижка у мастера {md(b.get('barber_name'))}?**\n\n"
                             f"Нам очень важно ваше мнение! Пожалуйста, оцените визит от 1 до 5 звезд 👇"
                         )
                         try:
                             await bot.send_message(user_id, review_msg, reply_markup=kb_builder.as_markup(), parse_mode=ParseMode.MARKDOWN)
                             b["review_requested"] = True
                             
-                            if config.supabase_client:
-                                config.supabase_client.table("barbershop_bookings").update({"review_requested": True}).eq("id", booking_id).execute()
-                            else:
-                                with open(booking.BOOKINGS_FILE, "w", encoding="utf-8") as f:
-                                    json.dump(bookings, f, ensure_ascii=False, indent=2)
+                            booking.update_booking(b["id"], review_requested=True)
                                     
                             logger.info(f"Sent review request to user {user_id} for booking {booking_id}")
                         except Exception as e:

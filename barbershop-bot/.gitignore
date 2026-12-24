@@ -9,5 +9,8 @@ __pycache__/
 # Local files & keys
 .env
 bookings.json
+clients.json
+reviews.json
+loyalty_log.json
 .vscode/
 .idea/

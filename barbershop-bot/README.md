@@ -52,6 +52,21 @@
    python main.py
    ```
 
+### 3. База данных Supabase (для реальных клиентов)
+
+1. В **SQL Editor** выполните по порядку `schema.sql` и `schema_migration.sql`.
+2. В `.env` укажите `SUPABASE_URL` и `SUPABASE_KEY`. Нужен секретный ключ **service_role**: он хранится только на сервере, его нельзя вставлять на сайт или в Git.
+3. Заполните услуги и мастеров: `python seed_db.py`. Без этого записи не сохранятся.
+4. Выполните `schema_security.sql`. Он закрывает имена и телефоны клиентов от посторонних.
+
+> ⚠️ После шага 4 веб-панель `barbershop-admin` будет работать только после входа через Supabase Auth. Пока в панели нет страницы входа, она не покажет данные.
+
+### 4. Тесты
+
+```bash
+python -m pytest
+```
+
 ---
 
 ## 📁 Структура проекта
@@ -78,4 +93,5 @@
 5. В разделе **Environment Variables** добавьте:
    - `TELEGRAM_BOT_TOKEN`
    - `GEMINI_API_KEY`
+   - `SUPABASE_URL`, `SUPABASE_KEY`, `ADMIN_TELEGRAM_IDS`
 6. Нажмите **Deploy**. Бот будет работать 24/7.

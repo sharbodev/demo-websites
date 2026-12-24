@@ -1,5 +1,7 @@
 import os
 import json
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from dotenv import load_dotenv
 from supabase import create_client, Client
@@ -21,6 +23,17 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
 ADMIN_TELEGRAM_IDS = [
     int(x.strip()) for x in os.getenv("ADMIN_TELEGRAM_IDS", "").split(",") if x.strip().isdigit()
 ]
+
+# Business time zone. Servers usually run in UTC, so never use datetime.now() directly.
+TIMEZONE = ZoneInfo(os.getenv("TIMEZONE") or "Asia/Bishkek")
+
+def now() -> datetime:
+    """Current wall-clock time at the business (naive, comparable with booking date/time)."""
+    return datetime.now(TIMEZONE).replace(tzinfo=None)
+
+def utc_timestamp() -> str:
+    """Timestamp for created_at/updated_at columns."""
+    return datetime.now(timezone.utc).isoformat()
 
 # Load Local Barbershop Context
 CONTEXT_FILE = BASE_DIR / "templates" / "barbershop.json"
@@ -68,6 +81,20 @@ def get_active_services():
         except Exception as e:
             print(f"Error loading services from Supabase: {e}")
     return LOCAL_CONTEXT.get("services", [])
+
+def get_service_durations() -> dict:
+    """
+    Returns {service_id: minutes}, including inactive services that may still have bookings.
+    """
+    services = LOCAL_CONTEXT.get("services", [])
+    if supabase_client:
+        try:
+            res = supabase_client.table("barbershop_services").select("id,duration_minutes").execute()
+            if res.data:
+                services = res.data
+        except Exception as e:
+            print(f"Error loading service durations from Supabase: {e}")
+    return {s["id"]: s["duration_minutes"] for s in services if s.get("duration_minutes")}
 
 def get_active_barbers():
     """
@@ -151,12 +178,15 @@ def get_client_by_tg_id(telegram_user_id: int):
 def get_client_by_phone(phone: str):
     # Normalize phone
     clean_phone = "".join(filter(str.isdigit, phone))
+    if not clean_phone:
+        # Referral profiles have no phone yet; they must not match each other
+        return None
     if supabase_client:
         try:
             res = supabase_client.table("barbershop_clients").select("*").execute()
             if res.data:
                 for c in res.data:
-                    c_clean = "".join(filter(str.isdigit, c.get("phone", "")))
+                    c_clean = "".join(filter(str.isdigit, c.get("phone") or ""))
                     if c_clean == clean_phone:
                         return c
         except Exception as e:
@@ -164,13 +194,12 @@ def get_client_by_phone(phone: str):
     # Local fallback
     clients = _load_local_json(CLIENTS_FILE)
     for c in clients:
-        c_clean = "".join(filter(str.isdigit, c.get("phone", "")))
+        c_clean = "".join(filter(str.isdigit, c.get("phone") or ""))
         if c_clean == clean_phone:
             return c
     return None
 
 def get_or_create_client(telegram_user_id: int, telegram_username: str, full_name: str, phone: str, referred_by: str = None):
-    from datetime import datetime
     import random
     import string
     
@@ -240,8 +269,8 @@ def get_or_create_client(telegram_user_id: int, telegram_username: str, full_nam
         "discount_percent": 20,
         "referral_code": referral_code,
         "referred_by": referred_by,
-        "created_at": datetime.now().isoformat(),
-        "updated_at": datetime.now().isoformat()
+        "created_at": utc_timestamp(),
+        "updated_at": utc_timestamp()
     }
     
     if supabase_client:
@@ -261,14 +290,13 @@ def get_or_create_client(telegram_user_id: int, telegram_username: str, full_nam
     return new_client
 
 def update_client_loyalty(client_id: str, visits: int, discount_available: bool, discount_percent: int = 20):
-    from datetime import datetime
     if supabase_client:
         try:
             supabase_client.table("barbershop_clients").update({
                 "loyalty_visits": visits,
                 "discount_available": discount_available,
                 "discount_percent": discount_percent,
-                "updated_at": datetime.now().isoformat()
+                "updated_at": utc_timestamp()
             }).eq("id", client_id).execute()
             return True
         except Exception as e:
@@ -282,13 +310,12 @@ def update_client_loyalty(client_id: str, visits: int, discount_available: bool,
             c["loyalty_visits"] = visits
             c["discount_available"] = discount_available
             c["discount_percent"] = discount_percent
-            c["updated_at"] = datetime.now().isoformat()
+            c["updated_at"] = utc_timestamp()
             break
     _save_local_json(CLIENTS_FILE, clients)
     return True
 
 def log_loyalty_action(client_id: str, booking_id: str, action: str, visits_before: int, visits_after: int, details: str = None):
-    from datetime import datetime
     log_entry = {
         "id": f"log_{int(datetime.now().timestamp())}",
         "client_id": client_id,
@@ -297,7 +324,7 @@ def log_loyalty_action(client_id: str, booking_id: str, action: str, visits_befo
         "visits_before": visits_before,
         "visits_after": visits_after,
         "details": details,
-        "created_at": datetime.now().isoformat()
+        "created_at": utc_timestamp()
     }
     if supabase_client:
         try:
@@ -313,7 +340,6 @@ def log_loyalty_action(client_id: str, booking_id: str, action: str, visits_befo
     _save_local_json(LOYALTY_LOG_FILE, logs)
 
 def save_review(booking_id: str, client_id: str, barber_id: str, rating: int, comment: str):
-    from datetime import datetime
     review = {
         "id": f"rev_{int(datetime.now().timestamp())}",
         "booking_id": booking_id,
@@ -321,7 +347,7 @@ def save_review(booking_id: str, client_id: str, barber_id: str, rating: int, co
         "barber_id": barber_id,
         "rating": rating,
         "comment": comment,
-        "created_at": datetime.now().isoformat()
+        "created_at": utc_timestamp()
     }
     if supabase_client:
         try:
